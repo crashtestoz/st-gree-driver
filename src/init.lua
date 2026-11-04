@@ -1,4 +1,4 @@
--- SmartThings Gree Air Conditioner Driver - Version 1.3.14
+-- SmartThings Gree Air Conditioner Driver - Version 1.3.15
 -- Copyright (c) 2025
 -- Features: ON/OFF control, Temperature setpoint control, Mode control (auto/cool/dry/fan/heat), Fan mode, Display light
 -- Fixed: Prevents duplicate device creation during discovery
@@ -16,8 +16,8 @@ local device_handler = require "device_handler"
 
 -- Driver initialization
 local function driver_init(driver, device)
-  log.info("Starting Gree AC driver - Version 1.3.14 - Fan mode with Auto/Low/Medium/High")
-  log.info("Features: ON/OFF, Temperature, Mode, Fan mode, Display light")
+  log.info("Starting Gree AC driver - Version 1.3.15 - Fan mode with Auto/Low/Medium/High")
+  log.info("Features: ON/OFF, Temperature, Mode, Fan mode, X-FAN / Coil Drying")
   log.info("Multi-split: Auto-creates sub-unit devices, requires sub_mac configuration in settings")
   log.info("See README for multi-split configuration instructions")
   device_handler.device_init(driver, device)
@@ -34,7 +34,7 @@ local driver_config = {
     removed = device_handler.device_removed
   },
   capability_handlers = {
-    -- Switch ON/OFF control (main component - AC power)
+    -- Switch ON/OFF: main controls AC power; xfan controls coil drying.
     [capabilities.switch.ID] = {
       [capabilities.switch.commands.on.NAME] = device_handler.switch_on,
       [capabilities.switch.commands.off.NAME] = device_handler.switch_off

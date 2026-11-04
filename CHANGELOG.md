@@ -1,5 +1,25 @@
 # Release notes
 
+## 1.3.15 — 2026-11-04
+
+- Add a separate **X-FAN / Coil Drying** switch using the standard SmartThings
+  `switch` capability on the `xfan` component. The main switch controls AC power.
+- Read `Blo` during polling and Refresh. Empty or invalid readings never become
+  OFF events; existing displayed values may remain until a valid reading arrives.
+- X-FAN commands check support and write only `Blo`. Apply only valid acknowledged
+  values, including firmware replies that return `p` without `val`.
+- Preserve AC power, operating mode, target temperature and fan speed. Ignore
+  commands addressed to an unknown switch component rather than changing power.
+- Explain that X-FAN indicates an enabled drying setting, not a running cycle or
+  full self-cleaning operation. Physical fan drying still requires observation.
+- Add regression coverage for component routing, external setting changes,
+  unsupported readings, timeouts, acknowledgements and existing-profile migration.
+- Validate the actual Lua X-FAN handler against the bedroom unit: a separate
+  query confirmed the enabled setting, the original setting was restored, and
+  AC power, mode, target, fan speed and the other unit were unchanged.
+- Keep measured room temperature unavailable on the tested module: `TemSen`
+  remained empty with the units OFF and the bedroom ON; never substitute `SetTem`.
+
 ## 1.3.14 — 2026-11-04
 
 ### Multi-split status polling

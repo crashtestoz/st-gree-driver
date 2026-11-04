@@ -26,12 +26,33 @@ was confirmed with a separate status query. Other firmware versions may differ.
 
 See [release notes](CHANGELOG.md) for the v1.3.14 changes and validation details.
 
+## X-FAN / Coil Drying
+
+Version 1.3.15 adds a separate **X-FAN / Coil Drying** ON/OFF switch in the
+device's detail view. The main switch continues to control AC power.
+
+- **ON** enables fan drying after shutdown following cooling or dehumidifying.
+- **OFF** disables that setting. Commands change only `Blo`, preserving AC power,
+  operating mode, target temperature and fan speed.
+- The switch shows whether drying is **enabled**, not whether a drying cycle is
+  currently running. AC power may show OFF while the drying fan finishes.
+- Polling and Refresh read the setting from the unit. Empty or invalid readings
+  do not produce a fabricated OFF event, and commands are skipped when the unit
+  does not report a valid X-FAN setting. An existing displayed value may remain
+  until the next valid reading.
+
+Behavior depends on the model and operating mode; X-FAN is intended for Cool and
+Dry modes. This is fan drying, not a full self-cleaning cycle. Control and status
+reporting were tested on an ME31-00/C7 module; physical drying after shutdown
+still needs observation. No measured room-temperature capability is added:
+the tested module returned an empty `TemSen`, and `SetTem` is the target only.
+
 ## Features
 - **Local control** without cloud dependencies
 - **Auto-discovery** of Gree AC units on local network  
 - **Auto-configuration** - IP, MAC, and encryption key detected automatically
 - **Multi-split support** - Control multiple AC units independently
-- **Version 1.3.14**: Per-unit status polling plus ON/OFF, temperature, mode and fan control
+- **Version 1.3.15**: Separate X-FAN switch, per-unit status polling, power, target temperature, mode and fan control
 
 ## Supported Devices
 - Gree / Sealy International / Breamar air conditioners with ME31-00/C7 WiFi module

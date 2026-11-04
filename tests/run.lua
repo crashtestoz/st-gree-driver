@@ -28,8 +28,10 @@ package.loaded.crypto = {
 }
 
 local sent, response, timeout = {}, nil, false
+local command_timeout, command_response = false, nil
 local gateway, bedroom_mac, living_mac = "gateway", "bedroom", "living"
 local powers = {[bedroom_mac] = 1, [living_mac] = 0, [gateway] = 1}
+local xfan_values = {[bedroom_mac] = 0, [living_mac] = 0, [gateway] = 0}
 package.loaded.cosock = {}
 package.loaded["cosock.socket"] = {
   udp = function()
@@ -47,15 +49,18 @@ package.loaded["cosock.socket"] = {
         return #data
       end,
       receivefrom = function()
-        if timeout then return nil, "timeout" end
-        local reply = response
+        if timeout or (command_timeout and request.t == "cmd") then return nil, "timeout" end
+        local reply = (request.t == "cmd" and command_response) or response
         if not reply then
           if request.t == "status" then
-            local values = {Pow = powers[request.mac], Mod = 1, SetTem = 25, WdSpd = 0, Lig = 0, TemUn = 0, TemSen = ""}
+            local values = {Pow = powers[request.mac], Mod = 1, SetTem = 25, WdSpd = 0, Lig = 0, TemUn = 0, TemSen = "", Blo = xfan_values[request.mac]}
             local dat = {}
             for i, name in ipairs(request.cols) do dat[i] = values[name] end
             reply = {t = "dat", r = 200, mac = request.mac, cols = request.cols, dat = dat}
           else
+            for i, name in ipairs(request.opt) do
+              if name == "Blo" then xfan_values[request.sub or gateway] = request.p[i] end
+            end
             reply = {t = "res", r = 200, opt = request.opt, val = request.p}
           end
         end
@@ -119,9 +124,14 @@ local function device(id, sub, is_sub)
     id = id, label = id, fields = {encryption_key = "test-key", is_sub_unit = is_sub}, events = {}, timers = {},
     preferences = {deviceIp = "192.0.2.1", deviceMac = gateway, subUnitMac = sub, cipherType = "ecb"}
   }
+  d.profile = {components = {main = {id = "main"}, xfan = {id = "xfan"}}}
   function d:get_field(name) return self.fields[name] end
   function d:set_field(name, value) self.fields[name] = value end
-  function d:emit_event(event) self.events[#self.events + 1] = event end
+  function d:emit_event(event) event.component = "main"; self.events[#self.events + 1] = event end
+  function d:emit_component_event(component, event)
+    event.component = component.id
+    self.events[#self.events + 1] = event
+  end
   function d:try_update_metadata() end
   d.thread = {
     call_on_schedule = function(_, interval, callback)
@@ -205,6 +215,94 @@ local restarted = device("Restarted", bedroom_mac, true)
 config.lifecycle_handlers.init({}, restarted)
 equal(#restarted.timers, 1, "startup must recreate polling timer")
 equal(restarted.fields.device_state.Pow, 1, "startup reads actual power")
+
+-- The two switch components must never control or report each other's state.
+local xfan_on = config.capability_handlers.switch.on
+local xfan_off = config.capability_handlers.switch.off
+local function last_switch(d, component)
+  for i = #d.events, 1, -1 do
+    local event = d.events[i]
+    if event.capability == "switch" and event.component == component then return event.value end
+  end
+end
+local test_unit = device("X-FAN test", bedroom_mac, true)
+handler.poll_device({}, test_unit)
+equal(last_switch(test_unit, "main"), "on")
+equal(last_switch(test_unit, "xfan"), "off", "initial X-FAN comes from Blo")
+local initial_temp = test_unit.fields.device_state.SetTem
+before = #sent
+local before_events = #test_unit.events
+xfan_on({}, test_unit, {component = "xfan"})
+equal(#sent, before + 2, "X-FAN reads support and sends one command")
+equal(#sent[#sent].payload.opt, 1)
+equal(sent[#sent].payload.opt[1], "Blo", "secondary ON must only write Blo")
+equal(sent[#sent].payload.p[1], 1)
+equal(sent[#sent].payload.sub, bedroom_mac)
+equal(last_switch(test_unit, "xfan"), "on")
+equal(#test_unit.events, before_events + 1, "X-FAN command emits only its own component")
+equal(test_unit.fields.device_state.Pow, 1, "X-FAN must preserve AC power")
+equal(test_unit.fields.device_state.Mod, 1, "X-FAN must preserve operating mode")
+equal(test_unit.fields.device_state.SetTem, initial_temp, "X-FAN must preserve target")
+equal(xfan_values[living_mac], 0, "other indoor unit is unaffected")
+xfan_off({}, test_unit, {component = "xfan"})
+equal(sent[#sent].payload.opt[1], "Blo", "secondary OFF must not write Pow")
+equal(sent[#sent].payload.p[1], 0)
+equal(last_switch(test_unit, "xfan"), "off")
+equal(last_switch(test_unit, "main"), "on")
+
+-- Commands without val may use p; malformed acknowledgements cannot fabricate state.
+command_response = {t = "res", r = 200, opt = {"Blo"}, p = {1}}
+xfan_on({}, test_unit, {component = "xfan"})
+equal(last_switch(test_unit, "xfan"), "on", "accept p-only acknowledgement")
+command_response = {t = "res", r = 200, opt = {"Blo", "Pow"}, val = {26, 0}}
+before_events = #test_unit.events
+xfan_off({}, test_unit, {component = "xfan"})
+equal(#test_unit.events, before_events, "invalid Blo acknowledgement emits nothing")
+equal(test_unit.fields.device_state.Pow, 1, "ignore unrelated acknowledgement fields")
+command_response = nil
+command_timeout = true
+xfan_off({}, test_unit, {component = "xfan"})
+equal(#test_unit.events, before_events, "command timeout must not emit OFF")
+command_timeout = false
+
+-- Polling/Refresh follow external setting changes even while AC power is OFF.
+powers[bedroom_mac] = 0
+xfan_values[bedroom_mac] = 1
+handler.refresh({}, test_unit)
+equal(last_switch(test_unit, "main"), "off")
+equal(last_switch(test_unit, "xfan"), "on", "enabled drying is independent of AC power")
+xfan_on({}, test_unit, {component = "main"})
+equal(sent[#sent].payload.opt[1], "Pow", "main ON must still control power only")
+equal(test_unit.fields.device_state.Blo, 1, "main ON preserves X-FAN")
+xfan_off({}, test_unit, {component = "main"})
+equal(sent[#sent].payload.opt[1], "Pow", "main OFF must still control power only")
+equal(test_unit.fields.device_state.Blo, 1, "main OFF preserves X-FAN")
+xfan_values[bedroom_mac] = 0
+handler.refresh({}, test_unit)
+equal(last_switch(test_unit, "xfan"), "off", "Refresh reads external X-FAN changes")
+xfan_values[bedroom_mac] = ""
+handler.refresh({}, test_unit)
+equal(test_unit.fields.device_state.Blo, nil, "unsupported readings clear cached Blo")
+before = #sent
+before_events = #test_unit.events
+xfan_on({}, test_unit, {component = "xfan"})
+equal(#sent, before + 1, "unsupported Blo permits a read, not a write")
+equal(#test_unit.events, before_events, "unsupported command does not emit success")
+local unsupported = device("Unsupported", bedroom_mac, true)
+handler.poll_device({}, unsupported)
+equal(last_switch(unsupported, "xfan"), nil, "unsupported Blo must not default to OFF")
+xfan_values[bedroom_mac] = 26
+handler.poll_device({}, unsupported)
+equal(last_switch(unsupported, "xfan"), nil, "invalid numeric Blo must not default to OFF")
+xfan_values[bedroom_mac] = 0
+local migrating = device("Old profile", bedroom_mac, true)
+migrating.profile.components.xfan = nil
+handler.poll_device({}, migrating)
+equal(last_switch(migrating, "main"), "off", "old profiles still report AC power")
+before = #sent
+xfan_on({}, test_unit, {component = "unknown"})
+equal(#sent, before, "unknown switch component must not control AC power")
+
 timeout = true
 local unknown = device("Unknown", living_mac, true)
 config.lifecycle_handlers.init({}, unknown)

@@ -1,5 +1,5 @@
 -- SmartThings Gree AC Device Handler
--- Version 1.3.14 - Read-only per-unit status polling
+-- Version 1.3.15 - Independent X-FAN / Coil Drying switch
 -- Gateway routing with individual indoor-unit status queries
 
 local capabilities = require "st.capabilities"
@@ -162,8 +162,19 @@ end
 
 -- Helper: Emit all UI states from a state table
 -- This updates fan speed, display light, mode, and temperature from command responses
+local function emit_xfan_state(device, value)
+  if value ~= 0 and value ~= 1 then return end
+  local component = device.profile and device.profile.components.xfan
+  -- Profile updates may not have reached an existing device yet.
+  if component then
+    device:emit_component_event(component, capabilities.switch.switch(value == 1 and "on" or "off"))
+  end
+end
+
 local function emit_all_states(device, state)
   if not state then return end
+
+  emit_xfan_state(device, state.Blo)
   
   -- Power state
   if state.Pow ~= nil then
@@ -436,7 +447,7 @@ function device_handler.poll_device(driver, device)
     return
   end
 
-  local params_to_query = {"Pow", "Mod", "SetTem", "WdSpd", "Lig", "TemUn", "TemSen"}
+  local params_to_query = {"Pow", "Mod", "SetTem", "WdSpd", "Lig", "TemUn", "TemSen", "Blo"}
   local status, err = gree_protocol.query_status(
     config.ip, config.mac, config.key, params_to_query, config.sub_mac, config.cipher_type
   )
@@ -454,10 +465,12 @@ function device_handler.poll_device(driver, device)
 
   local state = get_device_state(device)
   for name, value in pairs(status) do
-    if type(value) == "number" then
+    if name ~= "Blo" and type(value) == "number" then
       state[name] = value
     end
   end
+  -- Missing/unsupported Blo must never be interpreted as OFF.
+  state.Blo = (status.Blo == 0 or status.Blo == 1) and status.Blo or nil
   store_device_state(device, state)
   emit_all_states(device, state)
 
@@ -517,8 +530,56 @@ function device_handler.set_thermostat_mode(driver, device, command)
   end
 end
 
+-- The secondary switch controls the drying setting, never AC power or mode.
+function device_handler.set_xfan(driver, device, value)
+  local config = get_device_config(device)
+  if not config.ip or not config.mac or
+      (device:get_field("is_sub_unit") and not config.sub_mac) then
+    log.warn("Cannot set X-FAN until the device is configured")
+    return
+  end
+  config = ensure_device_key(device, config)
+  if not config then return end
+
+  -- Check support using a read; do not try to write an unavailable option.
+  local current, query_err = gree_protocol.query_status(
+    config.ip, config.mac, config.key, {"Blo"}, config.sub_mac, config.cipher_type
+  )
+  if not current or (current.Blo ~= 0 and current.Blo ~= 1) then
+    log.warn("X-FAN state unavailable; command skipped: " .. tostring(query_err))
+    return
+  end
+
+  local result, err = gree_protocol.send_command(
+    config.ip, config.mac, {Blo = value}, config.key, config.sub_mac, config.cipher_type
+  )
+  if not result then
+    log.warn("X-FAN command was not acknowledged: " .. tostring(err))
+    return
+  end
+
+  -- Accept only the acknowledged Blo value, never other response options.
+  local values = result.val or result.p
+  if result.opt and values then
+    for i, name in ipairs(result.opt) do
+      if name == "Blo" and (values[i] == 0 or values[i] == 1) then
+        local state = get_device_state(device)
+        state.Blo = values[i]
+        store_device_state(device, state)
+        emit_xfan_state(device, state.Blo)
+        return
+      end
+    end
+  end
+  log.warn("No valid X-FAN value in acknowledgement; waiting for status polling")
+end
+
 -- Switch ON command
 function device_handler.switch_on(driver, device, command)
+  if command and command.component == "xfan" then
+    return device_handler.set_xfan(driver, device, 1)
+  end
+  if command and command.component and command.component ~= "main" then return end
   log.info("Turning device ON: " .. device.label)
   
   local config = get_device_config(device)
@@ -553,6 +614,10 @@ end
 
 -- Switch OFF command
 function device_handler.switch_off(driver, device, command)
+  if command and command.component == "xfan" then
+    return device_handler.set_xfan(driver, device, 0)
+  end
+  if command and command.component and command.component ~= "main" then return end
   log.info("Turning device OFF: " .. device.label)
   
   local config = get_device_config(device)

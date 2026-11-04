@@ -23,6 +23,11 @@ components:
     version: 1
   categories:
   - name: AirConditioner
+- id: xfan
+  label: "X-FAN / Coil Drying"
+  capabilities:
+  - id: switch
+    version: 1
 preferences:
   - name: deviceIp
     title: "Device IP Address"
