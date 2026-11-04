@@ -1,6 +1,6 @@
 -- SmartThings Gree AC Device Handler
--- Version 1.3.12 - airConditionerFanMode for proper Auto/Low/Medium/High labels
--- Command-based state tracking for multi-split sub-units
+-- Version 1.3.14 - Read-only per-unit status polling
+-- Gateway routing with individual indoor-unit status queries
 
 local capabilities = require "st.capabilities"
 local log = require "log"
@@ -151,7 +151,7 @@ end
 
 -- Helper: Store device state
 local function store_device_state(device, state_data)
-  device:set_field("device_state", state_data)
+  device:set_field("device_state", state_data, {persist = true})
   device_states[device.id] = state_data
 end
 
@@ -270,31 +270,7 @@ function device_handler.device_added(driver, device)
     log.warn("No cached discovery info found for device - will need manual configuration")
   end
   
-  -- Set initial values (only capabilities we can reliably update)
-  device:emit_event(capabilities.switch.switch.off())
-  device:emit_event(capabilities.thermostatMode.thermostatMode.auto())
-  device:emit_event(capabilities.thermostatMode.supportedThermostatModes({"auto", "cool", "dryair", "fanonly", "heat"}))
-  device:emit_event(capabilities.thermostatCoolingSetpoint.coolingSetpoint({value = 25, unit = "C"}))
-  
-  -- Set fan mode initial state (may not exist on older profiles)
-  local ok, err = pcall(function()
-    device:emit_event(capabilities.airConditionerFanMode.fanMode("auto"))
-    device:emit_event(capabilities.airConditionerFanMode.supportedAcFanModes({"auto", "low", "medium", "high"}))
-  end)
-  if not ok then
-    log.warn("Fan mode capability not available on this device profile")
-  end
-  
-  -- Start polling with empty p[] array to avoid changing AC state
-  device.thread:call_on_schedule(
-    device.preferences.pollingInterval or 30,
-    function()
-      device_handler.poll_device(driver, device)
-    end,
-    "polling_schedule"
-  )
-  
-  log.info("Device initialized: " .. device.label)
+  device_handler.device_init(driver, device)
 end
 
 -- Initialize device on driver start
@@ -341,41 +317,33 @@ function device_handler.device_init(driver, device)
   device:emit_event(capabilities.thermostatMode.supportedThermostatModes({"auto", "cool", "dryair", "fanonly", "heat"}))
   log.info("Emitted supportedThermostatModes: auto, cool, dryair, fanonly, heat")
   
-  -- Emit initial states for all capabilities to enable controls (not grayed out)
-  -- These defaults will be overwritten by actual values from polling or commands
-  local last_state = get_device_state(device) or {}
-  
-  -- Power state
-  if last_state.Pow == 1 then
-    device:emit_event(capabilities.switch.switch.on())
-  else
-    device:emit_event(capabilities.switch.switch.off())
+  -- Restore only known state; an unknown unit must not be shown as OFF.
+  emit_all_states(device, get_device_state(device))
+
+  -- Recreate the timer on restart and replace it when preferences change.
+  local previous_timer = device:get_field("polling_timer")
+  if previous_timer then
+    device.thread:cancel_timer(previous_timer)
   end
-  
-  -- Mode
-  local mode = MODE_MAP[last_state.Mod or 0] or "auto"
-  device:emit_event(capabilities.thermostatMode.thermostatMode(mode))
-  
-  -- Temperature setpoint
-  local temp = last_state.SetTem or 25
-  device:emit_event(capabilities.thermostatCoolingSetpoint.coolingSetpoint({value = temp, unit = "C"}))
-  
-  -- Fan mode (protected for profile compatibility)
-  local fan_mode = FAN_MODE_MAP[last_state.WdSpd or 0] or "auto"
-  pcall(function()
-    device:emit_event(capabilities.airConditionerFanMode.fanMode(fan_mode))
-    device:emit_event(capabilities.airConditionerFanMode.supportedAcFanModes({"auto", "low", "medium", "high"}))
-  end)
-  
-  log.info("Emitted initial capability states")
-  
-  -- Start status polling
+  local timer = device.thread:call_on_schedule(
+    device.preferences.pollingInterval or 30,
+    function()
+      device_handler.poll_device(driver, device)
+    end,
+    "polling_schedule"
+  )
+  device:set_field("polling_timer", timer)
   device_handler.poll_device(driver, device)
 end
 
 -- Remove device
 function device_handler.device_removed(driver, device)
   log.info("Device removed: " .. device.label)
+  local timer = device:get_field("polling_timer")
+  if timer then
+    device.thread:cancel_timer(timer)
+    device:set_field("polling_timer", nil)
+  end
   device_states[device.id] = nil
 end
 
@@ -463,91 +431,36 @@ function device_handler.poll_device(driver, device)
   
   log.debug("Polling device status...")
   
-  local status, err
-  local is_sub_unit = device:get_field("is_sub_unit") or false
-  
-  -- IMPORTANT: Sub-units do not support status queries with this hardware
-  -- Status polling for sub-units always returns zeros regardless of actual state
-  -- The hardware only provides actual values in command responses (t:res)
-  -- Therefore: skip polling for sub-units and rely on command response state
-  if (is_sub_unit or (config.sub_mac and config.sub_mac ~= "")) then
-    log.debug("Skipping status poll for sub-unit: " .. (config.sub_mac or "unknown"))
-    log.debug("Sub-unit state maintained from command responses only")
-    -- Return the last known state from device memory
-    local last_state = get_device_state(device)
-    if next(last_state) then
-      log.debug("Using cached state from previous commands")
-      return  -- State is already set from last command
-    else
-      log.warn("No cached state for sub-unit - state unknown until first command")
-      return
-    end
-  else
-    -- Query status for main unit (traditional status query works here)
-    log.debug("Using traditional status query for main unit")
-    local params_to_query = {"Pow", "Mod", "SetTem", "WdSpd", "Lig", "TemUn", "TemSen"}
-    status, err = gree_protocol.query_status(config.ip, config.mac, config.key, params_to_query, nil, config.cipher_type)
+  if device:get_field("is_sub_unit") and not config.sub_mac then
+    log.warn("Cannot poll sub-unit until Sub-Unit MAC is configured")
+    return
   end
-  
+
+  local params_to_query = {"Pow", "Mod", "SetTem", "WdSpd", "Lig", "TemUn", "TemSen"}
+  local status, err = gree_protocol.query_status(
+    config.ip, config.mac, config.key, params_to_query, config.sub_mac, config.cipher_type
+  )
+
   if not status then
     log.error("Failed to query status: " .. tostring(err))
     return
   end
   
-  -- Store state
-  store_device_state(device, status)
-  
-  -- Update capabilities
-  
-  -- Power state
-  if status.Pow ~= nil then
-    if status.Pow == 1 then
-      device:emit_event(capabilities.switch.switch.on())
-    else
-      device:emit_event(capabilities.switch.switch.off())
+  -- Reject malformed power readings instead of treating them as OFF.
+  if status.Pow ~= 0 and status.Pow ~= 1 then
+    log.warn("Status response did not contain a valid power state")
+    return
+  end
+
+  local state = get_device_state(device)
+  for name, value in pairs(status) do
+    if type(value) == "number" then
+      state[name] = value
     end
   end
-  
-  -- Mode
-  if status.Mod ~= nil then
-    local mode = MODE_MAP[status.Mod] or "auto"
-    device:emit_event(capabilities.thermostatMode.thermostatMode(mode))
-    -- Always emit supported modes to ensure UI shows only valid options
-    device:emit_event(capabilities.thermostatMode.supportedThermostatModes({"auto", "cool", "dryair", "fanonly", "heat"}))
-  end
-  
-  -- Set temperature
-  if status.SetTem ~= nil and status.SetTem > 0 then
-    local unit = (status.TemUn == 1) and "F" or "C"
-    device:emit_event(capabilities.thermostatCoolingSetpoint.coolingSetpoint({
-      value = status.SetTem,
-      unit = unit
-    }))
-  end
-  
-  -- Current temperature (from sensor)
-  if status.TemSen ~= nil and status.TemSen ~= "" then
-    -- Gree TemSen has +40 offset
-    local temp = tonumber(status.TemSen)
-    if temp then
-      local actual_temp = temp - 40
-      local unit = (status.TemUn == 1) and "F" or "C"
-      device:emit_event(capabilities.temperatureMeasurement.temperature({
-        value = actual_temp,
-        unit = unit
-      }))
-    end
-  end
-  
-  -- Fan mode (protected for older profiles)
-  if status.WdSpd ~= nil then
-    local st_fan_mode = FAN_MODE_MAP[status.WdSpd] or "auto"
-    pcall(function()
-      device:emit_event(capabilities.airConditionerFanMode.fanMode(st_fan_mode))
-      device:emit_event(capabilities.airConditionerFanMode.supportedAcFanModes({"auto", "low", "medium", "high"}))
-    end)
-  end
-  
+  store_device_state(device, state)
+  emit_all_states(device, state)
+
   log.debug("Status update complete")
 end
 
@@ -620,52 +533,22 @@ function device_handler.switch_on(driver, device, command)
     return
   end
   
-  -- Build command - only send Pow parameter
-  -- Some AC models reject commands with multiple parameters during power changes
-  -- Send command with ALL parameters we want to read back
-  -- The response will include val[] for all opts[] we send
-  -- This allows us to sync temperature, fan mode, display light on power on
-  local params = {
-    Pow = 1,
-    SetTem = nil,  -- nil means "read current value"
-    Mod = nil,
-    WdSpd = nil,
-    Lig = nil
-  }
-  
-  -- Actually, Gree protocol requires explicit values. Let's send Pow and query the rest.
-  -- We'll use a two-step approach: send Pow=1, then query status
   local result, err = gree_protocol.send_command(config.ip, config.mac, {Pow = 1}, config.key, config.sub_mac, config.cipher_type)
-  
-  if result then
-    log.info("Device turned ON")
-    device:emit_event(capabilities.switch.switch.on())
-    
-    -- Now send a "read" command to get all current values
-    -- We do this by sending current known values (or defaults) and reading back
-    local current_state = get_device_state(device) or {}
-    local read_params = {
-      Pow = 1,
-      SetTem = current_state.SetTem or 25,
-      Mod = current_state.Mod or 1,
-      WdSpd = current_state.WdSpd or 0,
-      Lig = current_state.Lig or 1
-    }
-    
-    local read_result, read_err = gree_protocol.send_command(config.ip, config.mac, read_params, config.key, config.sub_mac, config.cipher_type)
-    
-    if read_result and read_result.val and read_result.opt then
-      local state_update = {}
-      for i, opt_name in ipairs(read_result.opt) do
-        state_update[opt_name] = read_result.val[i]
-      end
-      store_device_state(device, state_update)
-      emit_all_states(device, state_update)
-      log.info("Synced all UI states after power on")
-    end
-  else
+  if not result then
     log.error("Failed to turn ON: " .. tostring(err))
+    return
   end
+
+  -- A command acknowledgement updates power without writing other settings.
+  local state = get_device_state(device)
+  state.Pow = 1
+  if result.val and result.opt then
+    for i, name in ipairs(result.opt) do
+      state[name] = result.val[i]
+    end
+  end
+  store_device_state(device, state)
+  emit_all_states(device, state)
 end
 
 -- Switch OFF command
@@ -720,23 +603,6 @@ end
 function device_handler.refresh(driver, device, command)
   log.info("Refreshing device status: " .. device.label)
   
-  local config = get_device_config(device)
-  local is_sub_unit = (config.sub_mac and config.sub_mac ~= "")
-  
-  if is_sub_unit then
-    log.warn("LIMITATION: Multi-split sub-units cannot be polled for status")
-    log.warn("Status reflects last SmartThings command only")
-    log.warn("Changes via Gree app or remote control are NOT detected")
-    log.warn("For accurate status, control ONLY via SmartThings")
-    
-    -- Re-emit last known state from command responses (or defaults)
-    local last_state = get_device_state(device) or {}
-    emit_all_states(device, last_state)
-    log.info("Re-emitted all states for sub-unit")
-    return
-  end
-  
-  -- For main units, try normal status polling
   device_handler.poll_device(driver, device)
 end
 

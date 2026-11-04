@@ -411,10 +411,10 @@ function gree_protocol.send_command(device_ip, device_mac, params, encryption_ke
   local data, resp_ip, resp_port = udp:receivefrom()
   
   if not data then
-    log.warn("No command response received (may be normal)")
+    log.warn("No command response received; command outcome is unknown")
     log.debug("receivefrom returned: data=" .. tostring(data) .. ", ip=" .. tostring(resp_ip) .. ", port=" .. tostring(resp_port))
     udp:close()
-    return true -- Consider it successful even without response
+    return nil, "No command response"
   end
   
   log.debug("Received response from " .. tostring(resp_ip) .. ":" .. tostring(resp_port) .. ", length: " .. #data)
@@ -426,17 +426,20 @@ function gree_protocol.send_command(device_ip, device_mac, params, encryption_ke
   if response and response.pack then
     -- Decrypt response
     local decrypted = decrypt_response_message(response, encryption_key, cipher_type)
-    log.debug("Decrypted response: " .. decrypted)
+    log.debug("Decrypted response: " .. tostring(decrypted))
 
     if not decrypted then
       return nil, "Decryption failed"
     end
 
     local resp_data = json.decode(decrypted)
-    return resp_data
+    if resp_data and resp_data.t == "res" and resp_data.r == 200 then
+      return resp_data
+    end
+    return nil, "Invalid command acknowledgement"
   end
   
-  return true
+  return nil, "Invalid command response"
 end
 
 -- Query device status
@@ -458,17 +461,14 @@ function gree_protocol.query_status(device_ip, device_mac, encryption_key, param
     "SvSt", "TemUn", "TemSen"
   }
   
-  -- Create status query
+  -- Route the packet to the gateway, but address the indoor unit inside pack.
+  -- Commands use sub; status queries use mac instead.
+  local target_mac = (sub_unit_mac and sub_unit_mac ~= "") and sub_unit_mac or device_mac
   local query = {
     cols = params_to_query,
-    mac = device_mac,
+    mac = target_mac,
     t = "status"
   }
-  
-  -- Add sub-unit MAC if provided (for multi-split systems)
-  if sub_unit_mac then
-    query.sub = sub_unit_mac
-  end
   
   local query_json = json.encode(query)
   log.debug("Status query payload: " .. query_json)
@@ -516,16 +516,22 @@ function gree_protocol.query_status(device_ip, device_mac, encryption_key, param
   
   -- Decrypt response
   local decrypted = decrypt_response_message(response, encryption_key, cipher_type)
-  log.debug("Decrypted status: " .. decrypted)
+  log.debug("Decrypted status: " .. tostring(decrypted))
 
   if not decrypted then
     return nil, "Decryption failed"
   end
   
   local status_data = json.decode(decrypted)
+  if not status_data or status_data.t ~= "dat" or status_data.r ~= 200 then
+    return nil, "Invalid status response payload"
+  end
+  if status_data.mac ~= target_mac then
+    return nil, "Status response is for a different unit"
+  end
   
   -- Convert cols/dat arrays to key-value pairs
-  if status_data and status_data.cols and status_data.dat then
+  if type(status_data.cols) == "table" and type(status_data.dat) == "table" then
     local status = {}
     for i, col in ipairs(status_data.cols) do
       status[col] = status_data.dat[i]
@@ -533,7 +539,7 @@ function gree_protocol.query_status(device_ip, device_mac, encryption_key, param
     return status
   end
   
-  return status_data
+  return nil, "Missing status columns or values"
 end
 
 -- MultiGet: Query all sub-units at once (for multi-split systems)
@@ -609,100 +615,9 @@ function gree_protocol.multiget_status(device_ip, device_mac, encryption_key, pa
   return multiget_data
 end
 
--- Smart refresh: Use command-based query for sub-units (status queries don't work)
--- This sends a "read" command that returns current state in val array
+-- Compatibility wrapper: refresh is always a read-only status request.
 function gree_protocol.refresh_status(device_ip, device_mac, encryption_key, sub_unit_mac, cipher_type)
-  log.info("Smart refresh for device: " .. device_mac)
-  if sub_unit_mac then
-    log.info("Sub-unit MAC: " .. sub_unit_mac)
-  end
-  
-  local udp = create_udp_socket()
-  if not udp then
-    return nil, "Failed to create socket"
-  end
-  
-  -- Parameters we want to query
-  local params = {"Pow", "Mod", "SetTem", "WdSpd", "TemUn", "TemSen", "SwUpDn", "Quiet", "Turbo", "Lig"}
-  
-  -- Create a "query" command - we request current values
-  -- IMPORTANT: Provide a positional array (same length as opt[]) so firmware treats this as a read
-  -- Using {} resulted in the unit echoing the previous command instead of returning current state
-  local placeholder_values = {}
-  for _ = 1, #params do
-    table.insert(placeholder_values, 0)
-  end
-  local command = {
-    opt = params,
-    p = placeholder_values,
-    t = "cmd"
-  }
-  
-  -- Add sub-unit MAC if provided
-  if sub_unit_mac then
-    command.sub = sub_unit_mac
-  end
-  
-  local command_json = json.encode(command)
-  log.debug("Smart refresh command payload: " .. command_json)
-  
-  local message = create_encrypted_request(device_mac, command_json, encryption_key, cipher_type, 0)
-  if not message then
-    udp:close()
-    return nil, "Encryption failed"
-  end
-
-  local msg_json = json.encode(message)
-  log.debug("Sending smart refresh command")
-  
-  -- Send command
-  local ok, err = udp:sendto(msg_json, device_ip, gree_protocol.DEVICE_PORT)
-  if not ok then
-    udp:close()
-    return nil, "Failed to send: " .. tostring(err)
-  end
-  
-  -- Wait for response
-  udp:settimeout(3)
-  local data, err = udp:receive()
-  udp:close()
-  
-  if not data then
-    return nil, "No response: " .. tostring(err)
-  end
-  
-  log.debug("Received smart refresh response")
-  
-  local response = json.decode(data)
-  if response and response.pack then
-    -- Decrypt response
-    local decrypted = decrypt_response_message(response, encryption_key, cipher_type)
-    log.debug("Decrypted response: " .. decrypted)
-
-    if not decrypted then
-      return nil, "Decryption failed"
-    end
-    
-    local resp_data = json.decode(decrypted)
-    
-    -- Convert opt/val arrays to key-value pairs
-    if resp_data and resp_data.opt and resp_data.val then
-      local status = {
-        _raw_response = resp_data  -- Keep raw for debugging
-      }
-      for i, opt in ipairs(resp_data.opt) do
-        status[opt] = resp_data.val[i]
-      end
-      log.info("Smart refresh returned state: Pow=" .. tostring(status.Pow) .. 
-               ", Mod=" .. tostring(status.Mod) .. 
-               ", SetTem=" .. tostring(status.SetTem))
-      return status
-    end
-    
-    return resp_data
-  end
-  
-  return nil, "No pack in response"
+  return gree_protocol.query_status(device_ip, device_mac, encryption_key, nil, sub_unit_mac, cipher_type)
 end
 
 -- Get stored device info

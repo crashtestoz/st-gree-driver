@@ -2,22 +2,36 @@
 
 A Samsung SmartThings Edge driver for Gree air conditioners using the ME31-00/C7 WiFi dongle module.
 
-## ⚠️ Important Limitation for Multi-Split Systems
+## Multi-Split Status Polling
 
-**STATUS POLLING NOT SUPPORTED**: Multi-split sub-units cannot be polled for status via local protocol. This means:
-- ✅ **Control via SmartThings works perfectly**
-- ❌ **Changes via Gree app or remote control are NOT detected**
-- **Why**: Gree app uses cloud servers; SmartThings uses local UDP (no cloud, better privacy)
-- **Recommendation**: Control ONLY via SmartThings for accurate status
+**Version 1.3.14 supports local status polling for each indoor unit**, including
+changes made from a wall panel, remote, or Gree app. Each SmartThings device needs
+the correct **Sub-Unit MAC (Multi-split)** preference.
 
-See [Multi-Split Limitations](docs/MULTI_SPLIT_LIMITATIONS.md) for detailed explanation and cloud vs local architecture.
+The driver queries the WiFi module using its IP and MAC for routing, with the
+indoor unit's MAC in the encrypted status payload's `mac` field. The `sub` field
+is used for commands, not status queries. Earlier versions queried the gateway's
+status and incorrectly treated its empty readings as a hardware limitation.
+
+- Status updates follow each device's configured polling interval (30 seconds by
+  default, adjustable to 10–300 seconds in **Status Polling Interval**).
+- **Refresh** requests current status immediately without changing AC settings.
+- Polling resumes after driver restarts and uses changes to the polling interval.
+- Turning ON changes power only; it preserves temperature, mode, fan and light settings.
+- Failed queries retain the last known state rather than reporting OFF.
+
+Validated on an ME31-00/C7 module with two indoor units: independent ON/OFF
+readings matched both units, a wall-panel change was detected, and an OFF command
+was confirmed with a separate status query. Other firmware versions may differ.
+
+See [release notes](CHANGELOG.md) for the v1.3.14 changes and validation details.
 
 ## Features
 - **Local control** without cloud dependencies
 - **Auto-discovery** of Gree AC units on local network  
 - **Auto-configuration** - IP, MAC, and encryption key detected automatically
 - **Multi-split support** - Control multiple AC units independently
-- **Version 1.3**: Full ON/OFF, temperature, and mode control
+- **Version 1.3.14**: Per-unit status polling plus ON/OFF, temperature, mode and fan control
 
 ## Supported Devices
 - Gree / Sealy International / Breamar air conditioners with ME31-00/C7 WiFi module
@@ -94,7 +108,8 @@ Most settings are **auto-configured**:
 - Advanced features (Quiet mode, Turbo, Swing control)
 
 ## Development
-See `IMPLEMENTATION_SUMMARY.md` for comprehensive development guidance and protocol details.
+Run the offline regression tests with `lua tests/run.lua` (Lua 5.3 or newer).
+Tests stub SmartThings and UDP; they do not communicate with real AC units.
 
 ## Protocol Documentation
 Based on reverse-engineered Gree WiFi protocol:
